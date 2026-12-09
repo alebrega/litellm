@@ -9,12 +9,16 @@ import inspect
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
+import uuid
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
+from dataclasses import dataclass
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast, overload
+from weakref import WeakKeyDictionary
 
 import anyio
 import httpx2
@@ -41,6 +45,7 @@ _DispatcherFactory: TypeAlias = Callable[
     [ReadStream[SessionMessage | Exception], WriteStream[SessionMessage]], JSONRPCDispatcher
 ]
 _SessionCallbackName: TypeAlias = Literal["sampling_callback", "elicitation_callback", "logging_callback"]
+_ResponseRetry: TypeAlias = Callable[[Callable[[], Awaitable[httpx2.Response]]], Awaitable[httpx2.Response]]
 
 
 SESSION_CLEANUP_TIMEOUT_MESSAGE: Final = "MCP session cleanup timed out"
@@ -55,6 +60,7 @@ class _SessionCallbackMap(TypedDict):
 
 from mcp.types import (
     CONNECTION_CLOSED,
+    INTERNAL_ERROR,
     METHOD_NOT_FOUND,
     REQUEST_TIMEOUT,
     CacheableResult,
@@ -103,7 +109,11 @@ from litellm.constants import (
     MCP_CLIENT_TIMEOUT,
     MCP_MAX_SSE_EVENT_SIZE_BYTES,
     MCP_NPM_CACHE_DIR,
+    MCP_TOOL_LISTING_CURSOR_TTL_SECONDS,
+    MCP_TOOL_LISTING_FINAL_PAGE_RETRY_WINDOW_SECONDS,
     MCP_TOOL_LISTING_MAX_PAGES,
+    MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS,
+    MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS_PER_OWNER,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
@@ -345,14 +355,166 @@ def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> Abstract
     return mcp_operation_trace_scope(queued=queued)
 
 
+_SessionKey: TypeAlias = tuple[str, str]
+_SessionTerminator: TypeAlias = Callable[[], Coroutine[object, object, None]]
+
+
+@dataclass(frozen=True)
+class _RetainedListingSession:
+    owner_key: _SessionKey
+    terminate: _SessionTerminator
+    timer: asyncio.TimerHandle
+
+
+class _ToolListingSessionTracker:
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        max_per_owner: int = MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS_PER_OWNER,
+        max_total: int = MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS,
+    ) -> None:
+        self._loop = loop
+        self._max_per_owner = max_per_owner
+        self._max_total = max_total
+        self._entries: Final[OrderedDict[_SessionKey, _RetainedListingSession]] = (  # mutable-ok: bounded LRU registry
+            OrderedDict()
+        )
+        self._pending_cleanups: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tracks deferred DELETE tasks
+
+    def try_retain(
+        self,
+        session_key: tuple[str, str],
+        owner_key: tuple[str, str],
+        delay_seconds: float,
+        terminate: Callable[[], Coroutine[object, object, None]],
+    ) -> bool:
+        existing: Final = self._entries.pop(session_key, None)
+        if existing is not None:
+            existing.timer.cancel()
+        else:
+            owner_count: Final = sum(1 for entry in self._entries.values() if entry.owner_key == owner_key)
+            if owner_count >= self._max_per_owner or len(self._entries) >= self._max_total:
+                return False
+        timer: Final = self._loop.call_later(delay_seconds, self._on_expired, session_key)
+        self._entries[session_key] = _RetainedListingSession(
+            owner_key=owner_key,
+            terminate=terminate,
+            timer=timer,
+        )
+        return True
+
+    def discard(self, session_key: tuple[str, str]) -> None:
+        existing: Final = self._entries.pop(session_key, None)
+        if existing is not None:
+            existing.timer.cancel()
+
+    def _on_expired(self, session_key: tuple[str, str]) -> None:
+        entry: Final = self._entries.pop(session_key, None)
+        if entry is None:
+            return
+        self._spawn_termination(entry.terminate)
+
+    def _spawn_termination(self, terminate: Callable[[], Coroutine[object, object, None]]) -> None:
+        if self._loop.is_closed():
+            return
+        task: Final = self._loop.create_task(terminate())
+        self._pending_cleanups.add(task)
+        task.add_done_callback(self._forget_cleanup)
+
+    def _forget_cleanup(self, task: asyncio.Task[None]) -> None:
+        self._pending_cleanups.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            verbose_logger.debug("Deferred MCP tool listing session cleanup failed: %s", error)
+
+
+_LISTING_SESSION_TRACKERS: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, _ToolListingSessionTracker]] = (
+    WeakKeyDictionary()
+)
+
+
+def _listing_session_tracker() -> _ToolListingSessionTracker:
+    loop: Final = asyncio.get_running_loop()
+    tracker: Final = _LISTING_SESSION_TRACKERS.get(loop)
+    if tracker is not None:
+        return tracker
+    created: Final = _ToolListingSessionTracker(loop)
+    _LISTING_SESSION_TRACKERS[loop] = created
+    return created
+
+
+class ToolListingSession:
+    def __init__(
+        self,
+        session_id: str | None = None,
+        protocol_version: str | None = None,
+        *,
+        owner_scope: str = "",
+        ttl_seconds: float = float(MCP_TOOL_LISTING_CURSOR_TTL_SECONDS),
+        final_page_retry_window_seconds: float = MCP_TOOL_LISTING_FINAL_PAGE_RETRY_WINDOW_SECONDS,
+    ) -> None:
+        self.session_id = session_id
+        self.protocol_version = protocol_version
+        self.owner_scope = owner_scope
+        self.ttl_seconds = max(0.0, ttl_seconds)
+        self.final_page_retry_window_seconds = max(0.0, final_page_retry_window_seconds)
+        self.initialized = False
+        self.retention_seconds: float | None = None
+        self.requires_retention = False
+        self.response_retry: _ResponseRetry | None = None
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        if self.session_id is None:
+            return {}
+        return {
+            "Mcp-Session-Id": self.session_id,
+            **({"MCP-Protocol-Version": self.protocol_version} if self.protocol_version is not None else {}),
+        }
+
+    def mark_initialized(self, protocol_version: str | None) -> None:
+        self.protocol_version = protocol_version
+        self.initialized = True
+
+    def retain_for_page(self, *, had_cursor: bool, has_next_cursor: bool) -> None:
+        if has_next_cursor:
+            self.retention_seconds = self.ttl_seconds if self.ttl_seconds > 0 else None
+            self.requires_retention = self.retention_seconds is not None
+            return
+        self.requires_retention = False
+        if had_cursor:
+            window: Final = min(self.ttl_seconds, self.final_page_retry_window_seconds)
+            self.retention_seconds = window if window > 0 else None
+            return
+        self.retention_seconds = None
+
+    def stop_retaining(self) -> None:
+        self.retention_seconds = None
+        self.requires_retention = False
+
+    async def observe_response(self, response: httpx2.Response) -> None:
+        if self.session_id is None:
+            self.session_id = response.headers.get("mcp-session-id")
+
+
 class _MCPHTTPClient(httpx2.AsyncClient):
     cleanup_scope: anyio.CancelScope | None = None
     cleanup_errors: tuple[Exception, ...] = ()
     post_failure: asyncio.Future[Exception] | None = None
+    response_retry: _ResponseRetry | None = None
 
     def _record_cleanup_error(self, error: Exception) -> None:
         if self.cleanup_scope is not None and self.cleanup_scope.shield:
             self.cleanup_errors += (error,)
+
+    def _record_post_failure(self, request: httpx2.Request, error: Exception) -> None:
+        if request.method != "POST":
+            return
+        if not isinstance(error, httpx2.HTTPStatusError):
+            return
+        if self.post_failure is None or self.post_failure.done():
+            return
+        self.post_failure.set_result(error)
 
     async def send(
         self,
@@ -378,22 +540,29 @@ class _MCPHTTPClient(httpx2.AsyncClient):
                 return termination
 
             return await _run_bounded_cleanup(terminate, self.cleanup_scope.deadline)
-        try:
-            response: Final = await super().send(request, stream=stream, auth=auth, follow_redirects=follow_redirects)
+
+        async def send_once() -> httpx2.Response:
+            response: Final = await super(_MCPHTTPClient, self).send(
+                request, stream=stream, auth=auth, follow_redirects=follow_redirects
+            )
             if request.method == "POST" and response.is_error and response.status_code != 404:
                 await response.aclose()
-                try:
-                    response.raise_for_status()
-                except httpx2.HTTPStatusError as error:
-                    if self.post_failure is not None and not self.post_failure.done():
-                        self.post_failure.set_result(error)
-                    raise
+                response.raise_for_status()
             if stream:
                 response.stream = _MCPResponseStream(
                     cast(httpx2.AsyncByteStream, response.stream), self._record_cleanup_error
                 )
             return response
+
+        try:
+            response: Final = (
+                await self.response_retry(send_once)
+                if request.method == "POST" and self.response_retry is not None
+                else await send_once()
+            )
+            return response
         except Exception as error:
+            self._record_post_failure(request, error)
             self._record_cleanup_error(error)
             raise
 
@@ -700,6 +869,7 @@ class MCPClient:
 
     def _create_transport_context(
         self,
+        listing_session: ToolListingSession | None = None,
     ) -> tuple[_TransportContext, httpx2.AsyncClient | None]:
         """
         Create the appropriate transport context based on transport type.
@@ -707,7 +877,6 @@ class MCPClient:
             Tuple of (transport_context, http_client).
             http_client is only set for HTTP transport and needs cleanup.
         """
-        http_client: httpx2.AsyncClient | None = None
         if self.transport_type == MCPTransport.stdio:
             if not self.stdio_config:
                 raise ValueError("stdio_config is required for stdio transport")
@@ -735,22 +904,22 @@ class MCPClient:
             )
         # HTTP transport (default)
         headers = self._get_auth_headers()
-        httpx_client_factory = (
-            self._create_httpx_client_factory()
-            if self._upstream_transport is None
-            else self._create_httpx_client_factory(transport=self._upstream_transport)
+        streamable_http_client_factory: Final = self._create_httpx_client_factory(
+            transport=self._upstream_transport,
+            listing_session=listing_session,
         )
         verbose_logger.debug("litellm headers for streamable_http_client: %s", headers)
-        http_client = httpx_client_factory(
-            headers=headers,
+        session_http_client: Final = streamable_http_client_factory(
+            headers=headers | dict(listing_session.headers if listing_session is not None else {}),
             timeout=httpx2.Timeout(self.timeout),
         )
         transport_ctx: Final = streamable_http_client(
             url=self.server_url,
-            http_client=http_client,
+            http_client=session_http_client,
+            terminate_on_close=listing_session is None,
             max_sse_event_size=MCP_MAX_SSE_EVENT_SIZE_BYTES,
         )
-        return transport_ctx, http_client
+        return transport_ctx, session_http_client
 
     def _get_safe_stdio_env(self, provided_env: dict[str, str] | None) -> dict[str, str] | None:
         """
@@ -848,6 +1017,7 @@ class MCPClient:
         on_cleanup: Callable[[], None] | None = None,
         on_notification: Callable[[ServerNotification], Awaitable[None]] | None = None,
         dispatcher_factory: _DispatcherFactory | None = None,
+        listing_session: ToolListingSession | None = None,
     ) -> TSessionResult:
         """
         Execute an operation within a transport and session context.
@@ -897,11 +1067,14 @@ class MCPClient:
                     )
                     session: Final = await session_ctx.__aenter__()
                     try:
-                        init_result: Final = await self._prepare_session(session)
-                        instructions: Final = getattr(init_result, "instructions", None)
-                        self._last_initialize_instructions = (
-                            instructions.strip() or None if isinstance(instructions, str) else None
-                        )
+                        if listing_session is None or listing_session.session_id is None:
+                            init_result: Final = await self._prepare_session(session)
+                            instructions: Final = getattr(init_result, "instructions", None)
+                            self._last_initialize_instructions = (
+                                instructions.strip() or None if isinstance(instructions, str) else None
+                            )
+                            if listing_session is not None:
+                                listing_session.mark_initialized(session.protocol_version)
                         result: Final = await operation(session)
                     except BaseException as operation_error:
                         in_flight_error = operation_error
@@ -960,6 +1133,7 @@ class MCPClient:
         on_cleanup: Callable[[], None] | None = None,
         on_notification: Callable[[ServerNotification], Awaitable[None]] | None = None,
         dispatcher_factory: _DispatcherFactory | None = None,
+        listing_session: ToolListingSession | None = None,
     ) -> TSessionResult:
         """Open a session, run the provided coroutine, and clean up.
 
@@ -968,9 +1142,15 @@ class MCPClient:
         not emit a warning per call; every other caller keeps the operator-visible warning."""
         http_client: httpx2.AsyncClient | None = None
         close_cancellation: asyncio.CancelledError | None = None
+        capacity_error: MCPError | None = None
+        in_flight_error: BaseException | None = None
         try:
             self._last_initialize_instructions = None
-            transport_ctx, http_client = self._create_transport_context()
+            transport_ctx, http_client = (  # rebind-ok: retain the created client for bounded cleanup
+                self._create_transport_context(listing_session)
+                if listing_session is not None
+                else self._create_transport_context()
+            )
             execution: Final = (
                 self._execute_session_operation(
                     transport_ctx,
@@ -980,12 +1160,14 @@ class MCPClient:
                     on_cleanup=on_cleanup,
                     on_notification=on_notification,
                     dispatcher_factory=dispatcher_factory,
+                    listing_session=listing_session,
                 )
                 if (
                     on_stream_error is not None
                     or on_cleanup is not None
                     or on_notification is not None
                     or dispatcher_factory is not None
+                    or listing_session is not None
                 )
                 else self._execute_session_operation(transport_ctx, operation, http_client=http_client)
             )
@@ -994,6 +1176,9 @@ class MCPClient:
                     _await_stdio_session(execution) if self.transport_type == MCPTransport.stdio else execution
                 )
         except Exception as e:
+            in_flight_error = e  # rebind-ok: preserve the operation failure over cleanup cancellation
+            if listing_session is not None:
+                listing_session.stop_retaining()
             read_timeout: Final = as_mcp_read_timeout(e)
             if read_timeout is not None:
                 verbose_logger.warning(
@@ -1005,19 +1190,114 @@ class MCPClient:
             _log: Final = verbose_logger.debug if quiet_on_error else verbose_logger.warning
             _log("MCP client run_with_session failed for %s", self.server_url or "stdio")
             raise
+        except asyncio.CancelledError as e:
+            in_flight_error = e  # rebind-ok: preserve the operation cancellation over cleanup cancellation
+            if listing_session is not None:
+                listing_session.stop_retaining()
+            raise
         finally:
             if http_client is not None:
+                try:
+                    if listing_session is not None and listing_session.session_id is not None and bool(self.server_url):
+                        retention_error: Final = await self._finalize_listing_session(http_client, listing_session)
+                        if retention_error is not None and in_flight_error is None:
+                            capacity_error = retention_error  # rebind-ok: raise after closing client
+                except (Exception, asyncio.CancelledError) as termination_error:  # noqa: BLE001  # cleanup failures must not replace the listing outcome
+                    verbose_logger.debug("MCP tool listing session termination failed")
+                    if (
+                        isinstance(termination_error, asyncio.CancelledError)
+                        and in_flight_error is None
+                        and close_cancellation is None
+                    ):
+                        close_cancellation = termination_error
                 try:
                     await _run_bounded_cleanup(http_client.aclose, anyio.current_time() + 1)
                 except (Exception, asyncio.CancelledError) as e:
                     verbose_logger.debug("Error during http_client cleanup: %s", e)
-                    if isinstance(e, asyncio.CancelledError):
+                    if isinstance(e, asyncio.CancelledError) and in_flight_error is None and close_cancellation is None:
                         close_cancellation = e
 
         if close_cancellation is not None:
             raise close_cancellation
+        if capacity_error is not None:
+            raise capacity_error
         await anyio.lowlevel.checkpoint_if_cancelled()
         return result
+
+    async def _finalize_listing_session(
+        self,
+        http_client: httpx2.AsyncClient,
+        listing_session: ToolListingSession,
+    ) -> MCPError | None:
+        if listing_session.session_id is None or not self.server_url:
+            return None
+        tracker: Final = _listing_session_tracker()
+        session_key: Final = (self.server_url, listing_session.session_id)
+        if listing_session.retention_seconds is not None and listing_session.retention_seconds > 0:
+            session_headers: Final = MappingProxyType(dict(listing_session.headers))
+            auth_headers: Final = MappingProxyType(self._get_auth_headers())
+            admitted: Final = tracker.try_retain(
+                session_key,
+                (listing_session.owner_scope, self.server_url),
+                listing_session.retention_seconds,
+                partial(self._terminate_listing_session, auth_headers, session_headers),
+            )
+            if admitted or not listing_session.initialized:
+                return None
+            await _run_bounded_cleanup(
+                partial(
+                    http_client.delete,
+                    self.server_url,
+                    headers=listing_session.headers,
+                    follow_redirects=False,
+                ),
+                anyio.current_time() + 1,
+            )
+            if listing_session.requires_retention:
+                return MCPError(
+                    code=INTERNAL_ERROR,
+                    message="Too many active MCP tool listing sessions",
+                )
+            return None
+        tracker.discard(session_key)
+        await _run_bounded_cleanup(
+            partial(
+                http_client.delete,
+                self.server_url,
+                headers=listing_session.headers,
+                follow_redirects=False,
+            ),
+            anyio.current_time() + 1,
+        )
+        return None
+
+    async def _terminate_listing_session(
+        self, auth_headers: Mapping[str, str], session_headers: Mapping[str, str]
+    ) -> None:
+        if not self.server_url:
+            return
+        factory: Final = self._create_httpx_client_factory(transport=self._upstream_transport)
+        http_client: Final = factory(
+            headers=dict(auth_headers) | dict(session_headers),
+            timeout=httpx2.Timeout(self.timeout),
+        )
+        try:
+            await _run_bounded_cleanup(
+                partial(
+                    http_client.delete,
+                    self.server_url,
+                    headers=session_headers,
+                    follow_redirects=False,
+                ),
+                anyio.current_time() + 1,
+            )
+        except Exception:  # noqa: BLE001  # background cleanup must not fail the event loop
+            verbose_logger.debug("Deferred MCP tool listing session termination failed")
+        finally:
+            try:
+                await _run_bounded_cleanup(http_client.aclose, anyio.current_time() + 1)
+            except Exception:  # noqa: BLE001  # background cleanup must not fail the event loop
+                verbose_logger.debug("Deferred MCP tool listing HTTP client cleanup failed")
 
     def open_persistent_session(
         self,
@@ -1081,7 +1361,10 @@ class MCPClient:
         return _strip_header_whitespace(headers)
 
     def _create_httpx_client_factory(
-        self, *, transport: httpx2.AsyncBaseTransport | None = None
+        self,
+        *,
+        transport: httpx2.AsyncBaseTransport | None = None,
+        listing_session: ToolListingSession | None = None,
     ) -> Callable[..., httpx2.AsyncClient]:
         """
         Create a custom httpx2 client factory that uses LiteLLM's SSL configuration.
@@ -1108,7 +1391,7 @@ class MCPClient:
             fallback_auth: Final = self._resolved_auth if self._resolved_auth is not None else self._aws_auth
             effective_auth: Final = auth if auth is not None else fallback_auth
             guard: Final = credential_redirect_hook(self.server_url, self._credential_slot)
-            return _MCPHTTPClient(
+            http_client: Final = _MCPHTTPClient(
                 transport=transport,
                 headers=headers,
                 timeout=timeout,
@@ -1121,11 +1404,14 @@ class MCPClient:
                             self._session_callbacks_override["response_hooks"]
                             if self._session_callbacks_override is not None
                             else _mcp_response_hooks()
-                        ),
+                        )
+                        + ([listing_session.observe_response] if listing_session is not None else []),
                         "request": [guard] if guard else [],
                     }
                 ),
             )
+            http_client.response_retry = listing_session.response_retry if listing_session is not None else None
+            return http_client
 
         return factory
 
@@ -1170,9 +1456,37 @@ class MCPClient:
         with anyio.fail_after(max(self.timeout, MCP_TOOL_LISTING_TIMEOUT)):
             return await self.run_with_session(fetch, quiet_on_error=True)
 
-    async def list_tools_page(self, params: PaginatedRequestParams) -> ListToolsResult:
+    async def list_tools_page(
+        self, params: PaginatedRequestParams, *, listing_session: ToolListingSession | None = None
+    ) -> ListToolsResult:
+        retained: Final = listing_session if self.transport_type == MCPTransport.http else None
+        if retained is not None and params.cursor is None:
+            retained.session_id = None
+            retained.protocol_version = None
+            retained.initialized = False
+            retained.retention_seconds = None
+
+        async def fetch(session: ClientSession) -> ListToolsResult:
+            # Reattached SDK sessions restart their request counter; IDs must remain unique upstream.
+            result: Final = (
+                ListToolsResult.model_validate(
+                    await session._dispatcher.send_raw_request(  # pyright: ignore[reportPrivateUsage]  # SDK lacks request ID override
+                        "tools/list",
+                        {"cursor": params.cursor},
+                        {"request_id": uuid.uuid4().hex, "timeout": self.timeout},
+                    )
+                )
+                if retained is not None and retained.session_id is not None and not retained.initialized
+                else await session.list_tools(params=params)
+            )
+            if retained is not None:
+                retained.retain_for_page(had_cursor=params.cursor is not None, has_next_cursor=bool(result.next_cursor))
+            return result
+
         with anyio.fail_after(max(self.timeout, MCP_TOOL_LISTING_TIMEOUT)):
-            return await self.run_with_session(lambda session: session.list_tools(params=params), quiet_on_error=True)
+            if retained is None:
+                return await self.run_with_session(fetch, quiet_on_error=True)
+            return await self.run_with_session(fetch, quiet_on_error=True, listing_session=retained)
 
     async def list_tools(self, raise_on_error: bool = False) -> list[MCPTool]:
         return (await self.list_tools_result(raise_on_error=raise_on_error)).tools
