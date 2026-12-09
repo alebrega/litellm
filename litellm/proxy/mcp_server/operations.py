@@ -114,6 +114,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListOk,
     ServerOutcome,
     classify_list_exception,
+    list_fault_http_status,
     outcome_wire_value,
 )
 from litellm.proxy.mcp_server.interactions import (
@@ -2249,6 +2250,7 @@ async def _list_tools_before_first_call(
     oauth2_headers: dict[str, str] | None,
     raw_headers: dict[str, str] | None,
     client_ip: str | None = None,
+    propagate_503: bool = True,
 ) -> None:
     """List ``server`` with the caller's own credentials when it does not yet expose ``tool_name`` here.
 
@@ -2264,7 +2266,7 @@ async def _list_tools_before_first_call(
         return
     await verify_profile_token(server, user_api_key_auth)
     try:
-        await _get_tools_from_mcp_servers(
+        listing: Final = await _get_tools_from_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
             mcp_servers=[server.server_id],
@@ -2278,8 +2280,24 @@ async def _list_tools_before_first_call(
         )
     except ProfileUnavailable:
         raise
+    except HTTPException as e:
+        if propagate_503 and e.status_code == 503:
+            raise
+        verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
+        return
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
+        return
+    if not propagate_503:
+        return
+    server_key: Final = _aggregate_server_key(server)
+    if server_key in listing.outcomes:
+        outcome: Final = listing.outcomes[server_key]
+        if isinstance(outcome, ServerListFault) and list_fault_http_status(outcome) == 503:
+            raise HTTPException(
+                status_code=503,
+                detail=outcome.public_message or f"MCP server {get_server_prefix(server)} is temporarily unavailable",
+            )
 
 
 async def execute_mcp_tool(
@@ -2426,6 +2444,8 @@ async def _execute_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
         client_ip=client_ip,
+        propagate_503=requested_server is None
+        or (first_call_target is not None and first_call_target.server_id == requested_server.server_id),
     )
 
     if requested_server is not None and not name_is_prefixed:
