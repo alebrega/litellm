@@ -8,6 +8,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, overload
 
+import anyio
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -1215,29 +1216,33 @@ class LiteLLM_Proxy_MCP_Handler:
                             )
                         )
                         try:
-                            while not billing_task.done():
-                                try:
-                                    await asyncio.shield(billing_task)
-                                except asyncio.CancelledError as exc:
-                                    if cancelled is None:
-                                        cancelled = exc
-                                except Exception:
+                            try:
+                                await asyncio.shield(billing_task)
+                            except asyncio.CancelledError as exc:
+                                cancelled = exc
+                                with anyio.CancelScope(shield=True):
+                                    while not billing_task.done():
+                                        try:
+                                            await asyncio.shield(billing_task)
+                                        except asyncio.CancelledError:
+                                            pass
+                        except Exception:
+                            verbose_logger.exception(
+                                "Failed to log MCP tool call success for %s",
+                                tool_name,
+                            )
+                        finally:
+                            succeeded_tool_calls.append(tool_call)
+                        if cancelled is not None:
+                            if not billing_task.cancelled():
+                                billing_exc: Final = billing_task.exception()
+                                if billing_exc is not None:
                                     verbose_logger.exception(
                                         "Failed to log MCP tool call success for %s",
                                         tool_name,
+                                        exc_info=billing_exc,
                                     )
-                            if cancelled is not None:
-                                if not billing_task.cancelled():
-                                    billing_exc: Final = billing_task.exception()
-                                    if billing_exc is not None:
-                                        verbose_logger.exception(
-                                            "Failed to log MCP tool call success for %s",
-                                            tool_name,
-                                            exc_info=billing_exc,
-                                        )
-                                raise cancelled
-                        finally:
-                            succeeded_tool_calls.append(tool_call)
+                            raise cancelled
 
                     # Format result for inclusion in response
                     result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
