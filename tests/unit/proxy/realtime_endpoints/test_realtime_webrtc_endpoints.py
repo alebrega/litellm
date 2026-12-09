@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from starlette.routing import Match
 
@@ -2188,7 +2188,10 @@ async def test_a_key_the_proxy_has_cached_is_read_for_a_realtime_call_while_the_
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _UnreachableDatabase())
 
     caller: Final = await _caller_auth_from_token(
-        {"key": "caller-key-hash", "caller_auth": {"end_user_id": "customer-7"}}, None, None
+        {"key": "caller-key-hash", "caller_auth": {"end_user_id": "customer-7"}},
+        None,
+        None,
+        Request({"type": "http"}),
     )
 
     assert caller is not None
@@ -2198,6 +2201,27 @@ async def test_a_key_the_proxy_has_cached_is_read_for_a_realtime_call_while_the_
         3,
         "customer-7",
     )
+
+
+@pytest.mark.asyncio
+async def test_realtime_token_enforces_the_current_backing_keys_ip_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.realtime_endpoints.endpoints import _caller_auth_from_token
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(AuthObject.virtual_key("caller-key-hash"), UserAPIKeyAuth(allowed_ips=["192.0.2.0/24"]))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _UnreachableDatabase())
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    request: Final = Request({"type": "http", "client": ("198.51.100.7", 8000)})
+    with pytest.raises(HTTPException) as denial:
+        await _caller_auth_from_token(
+            {"key": "caller-key-hash", "caller_auth": {"allowed_ips": []}}, None, None, request
+        )
+    assert denial.value.status_code == 403
 
 
 @pytest.mark.asyncio

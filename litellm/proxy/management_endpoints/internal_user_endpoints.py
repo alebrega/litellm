@@ -138,6 +138,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     UserSearchWhere,
     UserUpdateResult,
 )
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
 from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIM_DIRECTORY_METADATA_KEYS,
 )
@@ -718,9 +719,12 @@ async def new_user(
             teams = check_if_default_team_set()
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
+        allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
+        key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
         response: Final = await generate_key_helper_fn(
             request_type="user",
-            **data_json,
+            **key_params,
+            allowed_ips=allowed_ips,
             llm_router=None,
             actor=actor,
             key_writer=None,

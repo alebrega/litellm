@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
+from ipaddress import ip_address, ip_network
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
@@ -156,6 +157,34 @@ def get_request_ip_address(request: Request, use_x_forwarded_for: bool | None = 
 
 
 _get_request_ip_address: Final = get_request_ip_address
+
+
+def enforce_key_ip_allowlist(
+    allowed_ips: Sequence[str] | None,
+    request: Request,
+    use_x_forwarded_for: bool | None = False,
+) -> None:
+    if not allowed_ips:
+        return
+
+    client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
+    try:
+        address: Final = ip_address(client_ip or "")
+        networks: Final = tuple(ip_network(entry, strict=False) for entry in allowed_ips)
+        if any(address in network for network in networks):
+            return
+    except ValueError:
+        pass
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "Client IP is not allowed for this virtual key")
+
+
+def enforce_request_key_ip_allowlist(allowed_ips: Sequence[str] | None, request: Request) -> None:
+    if allowed_ips:
+        from litellm.proxy.proxy_server import general_settings_view
+
+        enforce_key_ip_allowlist(
+            allowed_ips, request, use_x_forwarded_for=general_settings_view().get("use_x_forwarded_for") is True
+        )
 
 
 def _check_valid_ip(

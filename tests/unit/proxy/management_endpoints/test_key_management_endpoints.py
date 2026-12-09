@@ -25849,6 +25849,107 @@ async def test_customer_binding_requires_admin_on_key_creation(field: str) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, ["192.0.2.0/24", "2001:db8::/32"]),
+        ({"allowed_ips": None}, ["192.0.2.0/24", "2001:db8::/32"]),
+        ({"allowed_ips": ["192.0.2.7", "2001:db8:1::/48"]}, ["192.0.2.7", "2001:db8:1::/48"]),
+    ],
+    ids=["omitted", "null", "narrower"],
+)
+async def test_restricted_key_generates_only_a_key_within_its_allowlist(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object], expected: list[str]
+) -> None:
+    prisma: Final = AsyncMock()
+    prisma.insert_data.return_value = SimpleNamespace(token=None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    caller: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24", "2001:db8::/32"]
+    )
+    await _common_key_generation_helper(
+        data=GenerateKeyRequest.model_validate(fields),
+        user_api_key_dict=caller,
+        litellm_changed_by=None,
+        team_table=None,
+    )
+    assert prisma.insert_data.await_args.kwargs["data"]["allowed_ips"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ("generate", "update", "regenerate"))
+@pytest.mark.parametrize("allowed_ips", ([], ["192.0.0.0/16"], ["2001:db9::/48"], ["192.0.2.7", "::1"]))
+async def test_restricted_key_cannot_write_an_allowlist_outside_its_own(
+    operation: Literal["generate", "update", "regenerate"], allowed_ips: list[str]
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24", "2001:db8::/32"]
+    )
+    existing: Final = LiteLLM_VerificationToken(token="existing", allowed_ips=caller.allowed_ips)
+    if operation == "generate":
+        with pytest.raises(HTTPException, match="cannot exceed") as rejected:
+            await _common_key_generation_helper(
+                data=GenerateKeyRequest(allowed_ips=allowed_ips),
+                user_api_key_dict=caller,
+                litellm_changed_by=None,
+                team_table=None,
+            )
+        assert rejected.value.status_code == 403
+        return
+    data: Final = (
+        UpdateKeyRequest(key="existing", allowed_ips=allowed_ips)
+        if operation == "update"
+        else RegenerateKeyRequest(allowed_ips=allowed_ips)
+    )
+    with pytest.raises(HTTPException, match="cannot exceed") as rejected:
+        await prepare_key_update_data(data, existing, user_api_key_dict=caller)
+    assert rejected.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", (None, RegenerateKeyRequest(allowed_ips=None)), ids=["omitted", "null"])
+@pytest.mark.parametrize("allowed_ips", (None, ["198.51.100.0/24"]))
+async def test_restricted_key_cannot_regenerate_a_key_with_broader_stored_scope(
+    data: RegenerateKeyRequest | None,
+    allowed_ips: list[str] | None,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24"])
+    existing: Final = LiteLLM_VerificationToken(token="existing", allowed_ips=allowed_ips)
+    with pytest.raises(HTTPException, match="cannot exceed") as rejected:
+        await _execute_virtual_key_regeneration(
+            prisma_client=AsyncMock(),
+            key_in_db=existing,
+            hashed_api_key=existing.token,
+            key="existing",
+            data=data,
+            user_api_key_dict=caller,
+            litellm_changed_by=None,
+            user_api_key_cache=AsyncMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+    assert rejected.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ("update", "regenerate"))
+@pytest.mark.parametrize("fields", ({}, {"allowed_ips": None}, {"allowed_ips": ["192.0.2.7"]}))
+async def test_restricted_key_can_preserve_or_narrow_an_allowlist(
+    operation: Literal["update", "regenerate"], fields: dict[str, object]
+) -> None:
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24"])
+    existing: Final = LiteLLM_VerificationToken(token="existing", allowed_ips=caller.allowed_ips)
+    data: Final = (
+        UpdateKeyRequest.model_validate({"key": "existing", **fields})
+        if operation == "update"
+        else RegenerateKeyRequest.model_validate(fields)
+    )
+    values: Final = await prepare_key_update_data(data, existing, user_api_key_dict=caller)
+    assert values.get("allowed_ips", existing.allowed_ips) == (fields.get("allowed_ips") or existing.allowed_ips)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("request_type", ("key", "user"))
 async def test_direct_key_mint_cannot_bypass_customer_binding_authorization(request_type: Literal["key", "user"]) -> None:
     with pytest.raises(HTTPException) as rejected:
