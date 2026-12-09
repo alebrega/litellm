@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.models.organization import LiteLLM_OrganizationTable
+from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -40,6 +41,12 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         self, organization_id: str, *, include_budget_table: bool = False
     ) -> LiteLLM_OrganizationTable | None:
         """An organization, with its budget row when asked."""
+        if strict_cache_refill():
+            row: Final = await _OrganizationTable(self._prisma_client, use_writer=True).table.find_unique(
+                where={"organization_id": organization_id},
+                include={"litellm_budget_table": include_budget_table, "object_permission": True},
+            )
+            return self._to_model(row)
         found: Final = await rust_database.required_repository(RustOrganizationRepository).find_with_optional_budget(
             organization_id, include_budget_table=include_budget_table
         )
