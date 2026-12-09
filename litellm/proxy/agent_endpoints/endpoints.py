@@ -66,7 +66,7 @@ from litellm.proxy.agent_endpoints.kill_switch import (
     fire_kill_switch,
     redact_kill_switch,
 )
-from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
+from litellm.proxy.agent_endpoints.managed_identity import is_unchanged_active_identity, raise_identity_failure
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
@@ -590,14 +590,17 @@ def _validate_managed_identity_request(
     except ValidationError as exc:
         name: Final = "Okta" if identity_config_model(raw) is OktaIdentityConfig else "Entra"
         raise HTTPException(400, f"Invalid {name} identity configuration") from exc
+    preserving_existing: Final = "identity" not in request or (
+        not isinstance(identity, AgentIdentityBinding) and is_unchanged_active_identity(identity, existing)
+    )
     if identity.provider == "okta":
-        if identity.issuer not in _okta_agent_issuers():
+        if not preserving_existing and identity.issuer not in _okta_agent_issuers():
             raise HTTPException(
                 400,
                 "Add this issuer to litellm_jwtauth.issuers with an audience and agent_identity_provider: okta first",
             )
         return
-    if identity.issuer not in _trusted_agent_issuers():
+    if not preserving_existing and identity.issuer not in _trusted_agent_issuers():
         raise HTTPException(400, "Configure trusted JWT issuer and audience validation for this Entra tenant first")
     mode: Final = request.get("execution_mode", existing.execution_mode if existing else "autonomous")
     missing_sso: Final = os.getenv("MICROSOFT_TENANT") != identity.tenant_id or not os.getenv("MICROSOFT_CLIENT_ID")

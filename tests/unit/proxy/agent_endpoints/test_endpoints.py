@@ -1841,3 +1841,52 @@ def test_okta_registration_exercises_real_jwt_issuer_opt_in_without_stubbing(mon
     assert not_opted_resp.status_code == 400, not_opted_resp.text
     assert "agent_identity_provider: okta first" in not_opted_resp.text
     database.db.litellm_agentstable.create.assert_not_called()
+
+
+@pytest.mark.parametrize("provider", ["okta", "microsoft_entra"])
+@pytest.mark.parametrize(
+    ("kind", "active", "fails"),
+    [
+        ("omit", True, False),
+        ("omit", False, False),
+        ("unchanged", True, False),
+        ("changed", True, True),
+        ("unchanged", False, True),
+    ],
+)
+def test_removed_issuer_allows_unchanged_agent_edits_but_refuses_binding_changes(
+    monkeypatch: pytest.MonkeyPatch, provider: str, kind: str, active: bool, fails: bool
+) -> None:
+    from tests.unit.proxy.agent_endpoints.test_managed_identity import (
+        BINDING,
+        OKTA_IDENTITY,
+        _okta_agent,
+        managed_agent,
+    )
+
+    monkeypatch.setattr(agent_endpoints, "_okta_agent_issuers", lambda: ())
+    monkeypatch.setattr(agent_endpoints, "_trusted_agent_issuers", lambda: ())
+    base: Final = _okta_agent("acme") if provider == "okta" else managed_agent()
+    assert base.identity is not None
+    existing: Final = (
+        base if active else base.model_copy(update={"identity": base.identity.model_copy(update={"active": False})})
+    )
+    payload: Final = (
+        OKTA_IDENTITY
+        if provider == "okta"
+        else BINDING.model_dump(exclude={"agent_id", "issuer", "revision", "last_authenticated_at", "active"})
+    )
+    body: PatchAgentRequest = (
+        {"agent_name": "renamed"}
+        if kind == "omit"
+        else {
+            "agent_name": "renamed",
+            "identity": payload if kind == "unchanged" else {**payload, "required_scopes": ("extra:scope",)},
+        }
+    )
+    if fails:
+        with pytest.raises(HTTPException) as exc:
+            agent_endpoints._validate_managed_identity_request(body, existing)
+        assert exc.value.status_code == 400
+    else:
+        agent_endpoints._validate_managed_identity_request(body, existing)
